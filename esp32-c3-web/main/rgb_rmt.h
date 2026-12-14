@@ -15,6 +15,7 @@
  *~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*/
 
 #ifndef WC_RGB_RMT_H
+#define WC_RGB_RMT_H
 
 /*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*/
 /*][ Include Files ][*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*/
@@ -30,23 +31,26 @@
 /*][ GLOBAL : Constants and Types ][~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*/
 /*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*/
 
-#define RGB_LED_HZ          (10000000)  /* 10Mhz = 0.1us ticks */
+#define RGB_LED_HZ              (10000000)  /* 10 MHz = 0.1 us ticks */
+#define RGB_LED_MIN_COUNT       (1)
+#define RGB_LED_DEFAULT_COUNT   (100)
+#define RGB_LED_MAX_COUNT       (256)
 
-/**
- * Struct to hold a brightness adjustable color
- * 
- * Each double value is 0.0 - 1.0, representing 0 - 100% of that
- * color. This is used to multiply the result of a 0 - 255 valued
- * gamma corrected lookup table. Lookup table indices are the
- * brightness (0 - 100).
- */
+#ifndef WC_RGB_LED_PIN
+#define WC_RGB_LED_PIN          (GPIO_NUM_7)
+#endif
+
+#ifndef WC_RGB_LED_COUNT
+#define WC_RGB_LED_COUNT        (RGB_LED_DEFAULT_COUNT)
+#endif
+
 typedef struct {
     double r;
     double g;
     double b;
 } RGB_COLOR_PCT;
 
-typedef enum{
+typedef enum {
     LED_WS2812_V1 = 0,
     LED_WS2812B_V1,
     LED_WS2812B_V2,
@@ -58,17 +62,20 @@ typedef enum{
     LED_PI554FCH,
 } RGB_LED_TYPE_E;
 
-/* Struct to defined RGB LED parameters */
-typedef struct{
-    INT32               pixel_sz_bytes; /* Size of a pixel in bytes (usually 3 or 4) */
-    double              T0H;            /* Time (us) spent high for an encoded "0 bit" */
-    double              T1H;            /* Time (us) spent high for an encoded "1 bit" */
-    double              T0L;            /* Time (us) spent low for an encoded "0 bit" */
-    double              T1L;            /* Time (us) spent low for an encoded "1 bit" */
-    double              TRS;            /* Time (us) spent low to reset */
+#ifndef WC_RGB_LED_TYPE
+#define WC_RGB_LED_TYPE         (LED_WS2812B_V1)
+#endif
+
+typedef struct {
+    INT32               pixel_sz_bytes;
+    double              T0H;
+    double              T1H;
+    double              T0L;
+    double              T1L;
+    double              TRS;
 } RGB_LED_TYPE_PARAMS;
 
-typedef enum{
+typedef enum {
     COLOR_Red = 0,
     COLOR_Orange,
     COLOR_Yellow,
@@ -82,31 +89,44 @@ typedef enum{
     COLOR_Pink,
     COLOR_Rose,
 
-    /* Number of default colors */
     NUM_DEFAULT_COLORS,
 } RGB_LED_DEFAULT_COLOR_E;
 
-/* Array to access */
 extern const RGB_COLOR_PCT RGB_LED_default_colors_S[];
-
-/*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*/
-/*][ LOCAL : Constants and Types ][*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*/
-/*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*/
-
-/*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*/
-/*][ GLOBAL : Exportable Variables ][*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*/
-/*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*/
 
 /*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*/
 /*][ GLOBAL : Exportable Function Prototypes ][*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*/
 /*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*/
 
-/* Core functions */
-extern STATUS_E RGB_LED_Init();
-extern STATUS_E RGB_LED_SetPixelColor(INT32 index, RGB_COLOR_PCT color, UINT8 brightness);
-extern STATUS_E RGB_LED_ModifyPixelBrightness(INT32 index, UINT8 brightness);
-extern STATUS_E RGB_LED_TransmitColors();
-extern STATUS_E RGB_LED_Wipe();
+#ifdef __cplusplus
+extern "C" {
+#endif
 
-#define WC_RGB_RMT_H
+extern void     RGB_LED_pin_preinit_low(void);
+extern STATUS_E RGB_LED_Init(void);
+
+extern STATUS_E RGB_LED_set_count(INT32 count_i32);
+extern INT32    RGB_LED_get_count(void);
+
+extern STATUS_E RGB_LED_set_global_brightness(UINT8 brightness_pct_u8);
+extern UINT8    RGB_LED_get_global_brightness(void);
+
+extern STATUS_E RGB_LED_set_pixel_rgb8(
+    INT32 index_i32,
+    UINT8 r_u8,
+    UINT8 g_u8,
+    UINT8 b_u8,
+    UINT8 pixel_brightness_pct_u8
+);
+
+extern STATUS_E RGB_LED_clear(void);
+extern STATUS_E RGB_LED_SetPixelColor(INT32 index_i32, RGB_COLOR_PCT color_S, UINT8 brightness_u8);
+extern STATUS_E RGB_LED_ModifyPixelBrightness(INT32 index_i32, UINT8 brightness_u8);
+extern STATUS_E RGB_LED_TransmitColors(void);
+extern STATUS_E RGB_LED_Wipe(void);
+
+#ifdef __cplusplus
+}
+#endif
+
 #endif

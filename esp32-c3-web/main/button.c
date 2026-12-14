@@ -4,15 +4,11 @@
  *      button.c
  *
  * PURPOSE:
- *      This module encapsulates the buttons.
- * 
- *      Buttons are periodically polled, and the state machine will generate
- *      "button events" which are sent through a queue defined in the messaging
- *      library.
+ *      This module encapsulates the buttons with an internal ring buffer and
+ *      zero cross-driver coupling.
  *
  * DEPENDENCIES:
  *      button.h
- *      lib_messaging.h
  *
  *==============================================================================
  * (C) Andrew Bright 2024, github.com/e5h
@@ -20,522 +16,348 @@
  *=============================================================================*/
 
 /*=============================================================================*/
-/*][ Feature Switches ][=======================================================*/
-/*=============================================================================*/
-
-/*=============================================================================*/
 /*][ Include Files ][==========================================================*/
 /*=============================================================================*/
 
 #include "button.h"
-#include "lib_messaging.h"
 #include "driver/gpio.h"
 
 /*=============================================================================*/
 /*][ LOCAL : Constants and Types ][============================================*/
 /*=============================================================================*/
 
-#define LOG_TAG "button.c" // Tag for optional ESP_LOGx calls
+#define LOG_TAG                 "button.c"
+#define BUTTON_RING_CAPACITY    (16)
 
 /*=============================================================================*/
 /*][ LOCAL : Variables ][======================================================*/
 /*=============================================================================*/
 
-static BUTTON_STATUS_T p_button_statuses_s[ NUM_BUTTONS ];
-static gpio_num_t p_button_gpio_pins_e[ NUM_BUTTONS ] =
-{
-    GPIO_NUM_4,     // Wifi button          (0) mapped to G4
-    GPIO_NUM_6,     // Color button         (1) mapped to G6
-    GPIO_NUM_5,     // Light button         (2) mapped to G5
-    //GPIO_NUM_3      // M5 builtin button    (3) mapped to G3
+static BUTTON_STATUS_T p_button_statuses_s[NUM_BUTTONS];
+
+static const gpio_num_t p_button_gpio_pins_e[NUM_BUTTONS] = {
+    GPIO_NUM_4,     /* BTN_WIFI  (SW1) */
+    GPIO_NUM_6,     /* BTN_COLOR (SW2) */
+    GPIO_NUM_5,     /* BTN_LIGHT (SW3 via JP1 1-2) */
 };
 
-CHAR* p_button_names_c[] = { "Wifi", "Color", "Light", "M5" };
-CHAR* p_state_names_c[] = { "idle", "debouncing", "pressed", "holding", "repeating" };
+static const CHAR* p_button_names_c[NUM_BUTTONS] = { "Wifi", "Color", "Light" };
+
+static volatile BOOL buttons_initialized_b  = FALSE;
+static volatile BOOL light_pin_enabled_b    = TRUE;
+
+static BUTTON_EVENT_T event_ring_s[BUTTON_RING_CAPACITY];
+static UINT8 event_ring_head_u8 = 0;
+static UINT8 event_ring_tail_u8 = 0;
+static UINT8 event_ring_count_u8 = 0;
+static portMUX_TYPE button_spinlock_s = portMUX_INITIALIZER_UNLOCKED;
 
 /*=============================================================================*/
 /*][ LOCAL : Function Definitions ][===========================================*/
 /*=============================================================================*/
 
-/**===< local >================================================================
- * NAME:
- * 
- * SUMMARY:
- * 
- * INPUT REQUIREMENTS:
- * 
- * OUTPUT GUARANTEES:
- **===< local >================================================================*/
-
-/**===< local >================================================================
- * NAME:
- *      button_read_status() - read the current status (on/off) of a button
- * 
- * SUMMARY:
- *      This is a local implementation, define the relevant HAL behaviour or
- *      otherwise to get a single button.
- * 
- * INPUT REQUIREMENTS:
- *      ---
- * 
- * OUTPUT GUARANTEES:
- *      Returns true (1) if the button is active, false (0) otherwise.
- **===< local >================================================================*/
-static BOOL button_read_status( BUTTON_E button_e )
+static void reset_button_slot(BUTTON_E button_e)
 {
-    BOOL button_status;
-
-    /* Buttons are all active low */
-    button_status = gpio_get_level( p_button_gpio_pins_e[ button_e ] ) ? FALSE : TRUE;
-
-    return button_status;
+    p_button_statuses_s[button_e].state_info_s.state_timer_u64 = 0;
+    p_button_statuses_s[button_e].state_info_s.prev_active_b   = FALSE;
+    p_button_statuses_s[button_e].state_info_s.edge_e          = BTN_EDGE_NONE;
+    p_button_statuses_s[button_e].state_info_s.last_state_e    = BTN_STATE_IDLE;
+    p_button_statuses_s[button_e].state_info_s.state_e         = BTN_STATE_IDLE;
+    p_button_statuses_s[button_e].event_s.button_e             = button_e;
+    p_button_statuses_s[button_e].event_s.event_e              = BTN_NO_EVENT;
 }
 
-/**===< global >===============================================================
- * NAME:
- * 
- * SUMMARY:
- * 
- * INPUT REQUIREMENTS:
- * 
- * OUTPUT GUARANTEES:
- **===< global >===============================================================*/
-
-/**===< global >===============================================================
- * NAME:
- *      BUTTON_init() - initialize all relevant button states / information
- * 
- * SUMMARY:
- *      Sets up all the button statuses in the local static variable of type
- *      BUTTON_STATUS_T. Calls other required external functions as needed.
- * 
- * INPUT REQUIREMENTS:
- *      Button hardware inputs have already been initialized (GPIO, etc.)
- * 
- * OUTPUT GUARANTEES:
- *      Returns an accurate status enum, properly reports any errors.
- **===< global >===============================================================*/
-STATUS_E BUTTON_init()
+static void configure_button_gpio_input(gpio_num_t pin_e)
 {
-    ESP_LOGI( LOG_TAG, "Initializing buttons." );
+    /* External 10 kR pull-ups (R7/R8/R9) and 0.1 uF debounce caps (C3/C4/C5) on PCB. */
+    gpio_config_t io_conf_s = {0};
+    io_conf_s.pin_bit_mask  = (1ULL << pin_e);
+    io_conf_s.mode          = GPIO_MODE_INPUT;
+    io_conf_s.pull_up_en    = GPIO_PULLUP_DISABLE;
+    io_conf_s.pull_down_en  = GPIO_PULLDOWN_DISABLE;
+    io_conf_s.intr_type     = GPIO_INTR_DISABLE;
+    (void)gpio_config(&io_conf_s);
+}
 
-    for( INT32 button_index_i32 = 0; button_index_i32 < NUM_BUTTONS; button_index_i32++ )
+static BOOL is_button_slot_enabled(BUTTON_E button_e)
+{
+    if (button_e == BTN_LIGHT && light_pin_enabled_b == FALSE)
     {
-        p_button_statuses_s[ button_index_i32 ].state_info_s.state_timer_u64 = 0;
-        p_button_statuses_s[ button_index_i32 ].state_info_s.prev_active_b = FALSE;
-        p_button_statuses_s[ button_index_i32 ].state_info_s.edge_e = BTN_EDGE_NONE;
-        p_button_statuses_s[ button_index_i32 ].state_info_s.last_state_e = BTN_STATE_IDLE;
-        p_button_statuses_s[ button_index_i32 ].state_info_s.state_e = BTN_STATE_IDLE;
-        p_button_statuses_s[ button_index_i32 ].event_s.button_e = button_index_i32;
-        p_button_statuses_s[ button_index_i32 ].event_s.event_e = BTN_NO_EVENT;
+        return FALSE;
+    }
+    return TRUE;
+}
 
-        // Configure the GPIO
-        gpio_set_direction(p_button_gpio_pins_e[ button_index_i32 ], GPIO_MODE_INPUT_OUTPUT);
-        gpio_pullup_dis(p_button_gpio_pins_e[ button_index_i32 ] );
-        gpio_pulldown_dis(p_button_gpio_pins_e[ button_index_i32 ] );
+static BOOL button_read_status(BUTTON_E button_e)
+{
+    return (gpio_get_level(p_button_gpio_pins_e[button_e]) == 0) ? TRUE : FALSE;
+}
+
+static void push_button_event(BUTTON_E button_e, BUTTON_EVENT_E event_e)
+{
+    portENTER_CRITICAL(&button_spinlock_s);
+    if (event_ring_count_u8 < BUTTON_RING_CAPACITY)
+    {
+        event_ring_s[event_ring_head_u8].button_e = button_e;
+        event_ring_s[event_ring_head_u8].event_e  = event_e;
+        event_ring_head_u8 = (UINT8)((event_ring_head_u8 + 1u) % BUTTON_RING_CAPACITY);
+        event_ring_count_u8++;
+    }
+    portEXIT_CRITICAL(&button_spinlock_s);
+}
+
+/*=============================================================================*/
+/*][ GLOBAL : Function Definitions ][==========================================*/
+/*=============================================================================*/
+
+STATUS_E BUTTON_init(void)
+{
+    ESP_LOGI(LOG_TAG, "Initializing buttons (light_pin_enabled=%d).", (int)light_pin_enabled_b);
+
+    for (INT32 button_index_i32 = 0; button_index_i32 < NUM_BUTTONS; button_index_i32++)
+    {
+        BUTTON_E button_e = (BUTTON_E)button_index_i32;
+        reset_button_slot(button_e);
+
+        if (is_button_slot_enabled(button_e) == TRUE)
+        {
+            configure_button_gpio_input(p_button_gpio_pins_e[button_e]);
+        }
     }
 
+    buttons_initialized_b = TRUE;
     return STATUS_OK;
 }
 
-/**===< global >===============================================================
- * NAME:
- *      BUTTON_poll() - poll every defined button
- * 
- * SUMMARY:
- *      Calls the abstracted function "button_read_status()" for each button
- *      enum, and uses these values to update the button state machine.
- * 
- * INPUT REQUIREMENTS:
- *      ---
- * 
- * OUTPUT GUARANTEES:
- *      All button edges will be caught and recorded, regardless of polling rate.
- **===< global >===============================================================*/
-STATUS_E BUTTON_poll()
+void BUTTON_set_light_pin_enabled(BOOL enabled_b)
 {
-    BOOL current_button_active_b;
+    BOOL normalized_b = (enabled_b != FALSE) ? TRUE : FALSE;
 
-    for( INT32 button_i32 = 0; button_i32 < NUM_BUTTONS; button_i32++ )
+    portENTER_CRITICAL(&button_spinlock_s);
+    light_pin_enabled_b = normalized_b;
+    reset_button_slot(BTN_LIGHT);
+    portEXIT_CRITICAL(&button_spinlock_s);
+
+    if (buttons_initialized_b == TRUE && normalized_b == TRUE)
     {
-        current_button_active_b = button_read_status( button_i32 );
+        configure_button_gpio_input(p_button_gpio_pins_e[BTN_LIGHT]);
+    }
+}
 
-        /* If the new 'active' status differs from the previous status */
-        if( current_button_active_b != p_button_statuses_s[ button_i32 ].state_info_s.prev_active_b )
+BOOL BUTTON_is_light_pin_enabled(void)
+{
+    return light_pin_enabled_b;
+}
+
+STATUS_E BUTTON_poll(void)
+{
+    for (INT32 button_i32 = 0; button_i32 < NUM_BUTTONS; button_i32++)
+    {
+        BUTTON_E button_e = (BUTTON_E)button_i32;
+        if (is_button_slot_enabled(button_e) == FALSE)
         {
-            switch( current_button_active_b )
-            {
-                /* Newly active -> rising edge */
-                case( TRUE ):
-                {
-                    p_button_statuses_s[ button_i32 ].state_info_s.edge_e = BTN_EDGE_RISING;
-                    break;
-                }
-
-                /* Newly inactive -> falling edge */
-                case( FALSE ):
-                {
-                    p_button_statuses_s[ button_i32 ].state_info_s.edge_e = BTN_EDGE_FALLING;
-                    break;
-                }
-
-                /* Error case */
-                default:
-                {
-                    p_button_statuses_s[ button_i32 ].state_info_s.edge_e = BTN_EDGE_NONE;
-                    break;
-                }
-            }
+            continue;
         }
-        /* If the new status has not changed */
+
+        BOOL current_button_active_b = button_read_status(button_e);
+
+        if (current_button_active_b != p_button_statuses_s[button_e].state_info_s.prev_active_b)
+        {
+            p_button_statuses_s[button_e].state_info_s.edge_e =
+                (current_button_active_b == TRUE) ? BTN_EDGE_RISING : BTN_EDGE_FALLING;
+        }
         else
         {
-            p_button_statuses_s[ button_i32 ].state_info_s.edge_e = BTN_EDGE_NONE;
+            p_button_statuses_s[button_e].state_info_s.edge_e = BTN_EDGE_NONE;
         }
 
-        /* Update the previous status */
-        p_button_statuses_s[ button_i32 ].state_info_s.prev_active_b = current_button_active_b;
+        p_button_statuses_s[button_e].state_info_s.prev_active_b = current_button_active_b;
     }
 
     return STATUS_OK;
 }
 
-/**===< global >===============================================================
- * NAME:
- *      BUTTON_update_state_machine() - updates button states, and generates
- *      button events.
- * 
- * SUMMARY:
- *      Goes through each entry in the BUTTON_STATUS_T array and evaluates the
- *      edges generated in the polling function. Depending on the edge and the
- *      current state, a new button state may be entered.
- * 
- *      Some state changes will result in the generation of a button event which
- *      is stored in the same BUTTON_STATUS_T array entry.
- * 
- *      This function should be called periodically, or after a button poll
- *      occurs.
- * 
- * INPUT REQUIREMENTS:
- *      ---
- * 
- * OUTPUT GUARANTEES:
- *      All button state transitions and button events will be caught and
- *      recorded successfully, regardless of the update rate.
- * 
- *      If any new event is generated, it will be returned as a status.
- **===< global >===============================================================*/
-STATUS_E BUTTON_update_state_machine()
+STATUS_E BUTTON_update_state_machine(void)
 {
     STATUS_E update_status_e = STATUS_NO_CHANGE;
 
-    BUTTON_EDGE_E       edge_e;
-    BUTTON_STATE_E      curr_state_e;
-    BUTTON_STATE_E      last_state_e;
-
-    for( INT32 button_i32 = 0; button_i32 < NUM_BUTTONS; button_i32++ )
+    for (INT32 button_i32 = 0; button_i32 < NUM_BUTTONS; button_i32++)
     {
-        edge_e          = p_button_statuses_s[ button_i32 ].state_info_s.edge_e;
-        curr_state_e    = p_button_statuses_s[ button_i32 ].state_info_s.state_e;
-        last_state_e    = p_button_statuses_s[ button_i32 ].state_info_s.last_state_e;
-
-        switch( curr_state_e )
+        BUTTON_E button_e = (BUTTON_E)button_i32;
+        if (is_button_slot_enabled(button_e) == FALSE)
         {
-            case( BTN_STATE_IDLE ):
-            {
-                /* Newly active from idle, begin debouncing a potential press */
-                if( edge_e == BTN_EDGE_RISING )
+            continue;
+        }
+
+        BUTTON_EDGE_E  edge_e       = p_button_statuses_s[button_e].state_info_s.edge_e;
+        BUTTON_STATE_E curr_state_e = p_button_statuses_s[button_e].state_info_s.state_e;
+        BUTTON_STATE_E last_state_e = p_button_statuses_s[button_e].state_info_s.last_state_e;
+        BUTTON_EVENT_E emitted_e    = BTN_NO_EVENT;
+
+        switch (curr_state_e)
+        {
+            case BTN_STATE_IDLE:
+                if (edge_e == BTN_EDGE_RISING)
                 {
-                    p_button_statuses_s[ button_i32 ].state_info_s.state_e = BTN_STATE_PRESS_DEBOUNCING;
+                    p_button_statuses_s[button_e].state_info_s.state_e = BTN_STATE_PRESS_DEBOUNCING;
                 }
                 break;
-            }
 
-            case( BTN_STATE_PRESS_DEBOUNCING ):
-            {
-                /* If debouncing just began, start a timer with the debounce timer duration */
-                if( curr_state_e != last_state_e )
+            case BTN_STATE_PRESS_DEBOUNCING:
+                if (curr_state_e != last_state_e)
                 {
-                    p_button_statuses_s[ button_i32 ].state_info_s.state_timer_u64 = TIMER_TimerStartMs( BTN_DEBOUNCE_MS );
+                    p_button_statuses_s[button_e].state_info_s.state_timer_u64 = TIMER_TimerStartMs(BTN_DEBOUNCE_MS);
                 }
 
-                /* If the button became inactive, cancel debouncing */
-                if( edge_e == BTN_EDGE_FALLING )
+                if (edge_e == BTN_EDGE_FALLING)
                 {
-                    p_button_statuses_s[ button_i32 ].state_info_s.state_e = BTN_STATE_IDLE;
+                    p_button_statuses_s[button_e].state_info_s.state_e = BTN_STATE_IDLE;
                 }
-
-                /* Otherwise, check the timer to see if the debounce delay has elapsed */
-                else if( TIMER_TimerHasExpiredMs( p_button_statuses_s[ button_i32 ].state_info_s.state_timer_u64 ) )
+                else if (TIMER_TimerHasExpiredMs(p_button_statuses_s[button_e].state_info_s.state_timer_u64))
                 {
-                    /* Button has met the 'press' requirement, queue state and set event */
-                    p_button_statuses_s[ button_i32 ].state_info_s.state_e = BTN_STATE_PRESS_HOLDING;
-                    p_button_statuses_s[ button_i32 ].event_s.event_e = BTN_PRESSED;
-                    update_status_e = STATUS_NEW_EVENT;
+                    p_button_statuses_s[button_e].state_info_s.state_e = BTN_STATE_PRESS_HOLDING;
+                    emitted_e = BTN_PRESSED;
                 }
                 break;
-            }
 
-            case( BTN_STATE_PRESS_HOLDING ):
-            {
-                /* If button was just pressed, start a timer with the hold timer duration */
-                if( curr_state_e != last_state_e )
+            case BTN_STATE_PRESS_HOLDING:
+                if (curr_state_e != last_state_e)
                 {
-                    p_button_statuses_s[ button_i32 ].state_info_s.state_timer_u64 = TIMER_TimerStartMs( BTN_HOLD_MS );
+                    p_button_statuses_s[button_e].state_info_s.state_timer_u64 = TIMER_TimerStartMs(BTN_HOLD_MS);
                 }
 
-                /* If the button became inactive, cancel holding */
-                if( edge_e == BTN_EDGE_FALLING )
+                if (edge_e == BTN_EDGE_FALLING)
                 {
-                    p_button_statuses_s[ button_i32 ].state_info_s.state_e = BTN_STATE_IDLE;
-                    p_button_statuses_s[ button_i32 ].event_s.event_e = BTN_PRESS_RELEASED;
-                    update_status_e = STATUS_NEW_EVENT;
+                    p_button_statuses_s[button_e].state_info_s.state_e = BTN_STATE_IDLE;
+                    emitted_e = BTN_PRESS_RELEASED;
                 }
-
-                /* Otherwise, check the timer to see if the hold duration has elapsed */
-                else if( TIMER_TimerHasExpiredMs( p_button_statuses_s[ button_i32 ].state_info_s.state_timer_u64 ) )
+                else if (TIMER_TimerHasExpiredMs(p_button_statuses_s[button_e].state_info_s.state_timer_u64))
                 {
-                    /* Button has met the 'hold' requirement, queue state and set event */
-                    p_button_statuses_s[ button_i32 ].state_info_s.state_e = BTN_STATE_BEING_HELD;
-                    p_button_statuses_s[ button_i32 ].event_s.event_e = BTN_HELD;
-                    update_status_e = STATUS_NEW_EVENT;
+                    p_button_statuses_s[button_e].state_info_s.state_e = BTN_STATE_BEING_HELD;
+                    emitted_e = BTN_HELD;
                 }
                 break;
-            }
 
-            case( BTN_STATE_BEING_HELD ):
-            {
-                /* If button was just held, start a timer with the hold timer duration before repeating */
-                if( curr_state_e != last_state_e )
+            case BTN_STATE_BEING_HELD:
+                if (curr_state_e != last_state_e)
                 {
-                    p_button_statuses_s[ button_i32 ].state_info_s.state_timer_u64 = TIMER_TimerStartMs( BTN_HOLD_MS );
+                    p_button_statuses_s[button_e].state_info_s.state_timer_u64 = TIMER_TimerStartMs(BTN_HOLD_MS);
                 }
 
-                /* If the button became inactive, cancel hold-for-repeat */
-                if( edge_e == BTN_EDGE_FALLING )
+                if (edge_e == BTN_EDGE_FALLING)
                 {
-                    p_button_statuses_s[ button_i32 ].state_info_s.state_e = BTN_STATE_IDLE;
-                    p_button_statuses_s[ button_i32 ].event_s.event_e = BTN_HOLD_RELEASED;
-                    update_status_e = STATUS_NEW_EVENT;
+                    p_button_statuses_s[button_e].state_info_s.state_e = BTN_STATE_IDLE;
+                    emitted_e = BTN_HOLD_RELEASED;
                 }
-
-                /* Otherwise, check the timer to see if the hold duration has elapsed */
-                else if( TIMER_TimerHasExpiredMs( p_button_statuses_s[ button_i32 ].state_info_s.state_timer_u64 ) )
+                else if (TIMER_TimerHasExpiredMs(p_button_statuses_s[button_e].state_info_s.state_timer_u64))
                 {
-                    /* Button has met the 'repeat' requirement, queue state and set event */
-                    p_button_statuses_s[ button_i32 ].state_info_s.state_e = BTN_STATE_REPEATING;
-                    p_button_statuses_s[ button_i32 ].event_s.event_e = BTN_REPEAT;
-                    update_status_e = STATUS_NEW_EVENT;
+                    p_button_statuses_s[button_e].state_info_s.state_e = BTN_STATE_REPEATING;
+                    emitted_e = BTN_REPEAT;
                 }
                 break;
-            }
 
-            case( BTN_STATE_REPEATING ):
-            {
-                /* If repeating just began, begin a timer with the repeat delay */
-                if( curr_state_e != last_state_e )
+            case BTN_STATE_REPEATING:
+                if (curr_state_e != last_state_e)
                 {
-                    p_button_statuses_s[ button_i32 ].state_info_s.state_timer_u64 = TIMER_TimerStartMs( BTN_REPEAT_MS );
+                    p_button_statuses_s[button_e].state_info_s.state_timer_u64 = TIMER_TimerStartMs(BTN_REPEAT_MS);
                 }
 
-                /* If the button became inactive, return to idle */
-                if( edge_e == BTN_EDGE_FALLING )
+                if (edge_e == BTN_EDGE_FALLING)
                 {
-                    p_button_statuses_s[ button_i32 ].state_info_s.state_e = BTN_STATE_IDLE;
-                    p_button_statuses_s[ button_i32 ].event_s.event_e = BTN_HOLD_RELEASED;
-                    update_status_e = STATUS_NEW_EVENT;
+                    p_button_statuses_s[button_e].state_info_s.state_e = BTN_STATE_IDLE;
+                    emitted_e = BTN_HOLD_RELEASED;
                 }
-
-                /* Otherwise, check the timer to see if the repeat delay elapsed */
-                else if( TIMER_TimerHasExpiredMs( p_button_statuses_s[ button_i32 ].state_info_s.state_timer_u64 ) )
+                else if (TIMER_TimerHasExpiredMs(p_button_statuses_s[button_e].state_info_s.state_timer_u64))
                 {
-                    /* Button has met the 'repeat' requirement, queue state and set event */
-                    p_button_statuses_s[ button_i32 ].event_s.event_e = BTN_REPEAT;
-                    update_status_e = STATUS_NEW_EVENT;
-
-                    /* Restart the timer for another repeat */
-                    p_button_statuses_s[ button_i32 ].state_info_s.state_timer_u64 = TIMER_TimerStartMs( BTN_REPEAT_MS );
+                    emitted_e = BTN_REPEAT;
+                    p_button_statuses_s[button_e].state_info_s.state_timer_u64 = TIMER_TimerStartMs(BTN_REPEAT_MS);
                 }
                 break;
-            }
 
             default:
-            {
                 break;
-            }
-        }/*end-switch*/
+        }
 
-        /* Update the last state */
-        p_button_statuses_s[ button_i32 ].state_info_s.last_state_e = curr_state_e;
+        p_button_statuses_s[button_e].state_info_s.last_state_e = curr_state_e;
 
-    }/*end-for*/
+        if (emitted_e != BTN_NO_EVENT)
+        {
+            p_button_statuses_s[button_e].event_s.event_e = emitted_e;
+            push_button_event(button_e, emitted_e);
+            update_status_e = STATUS_NEW_EVENT;
+        }
+    }
 
     return update_status_e;
 }
 
-/**===< global >===============================================================
- * NAME:
- *      BUTTON_send_events_to_queue() - check for new events, send them to other
- *      areas in the program via the messaging library.
- * 
- * SUMMARY:
- *      Goes through each element in the BUTTON_STATUS_T array and checks if
- *      anything other than "BTN_NO_EVENT" is present. If an actual event is
- *      present, it sends it through a queue defined in lib_messaging.h. At
- *      the end, clears all pending events.
- * 
- * INPUT REQUIREMENTS:
- *      ---
- * 
- * OUTPUT GUARANTEES:
- *      Returns an "OK" status if all events were sent successfully.
- **===< global >===============================================================*/
-STATUS_E BUTTON_send_events_to_queue()
+BOOL BUTTON_pop_event(BUTTON_EVENT_T* p_event_s)
 {
-    STATUS_E            send_status_e = STATUS_OK;
-    MESSAGE_CONTENT_T   msg_s;
-
-    msg_s.topic_e = MSG_BUTTONS;
-
-    for( INT32 button_i32 = 0; button_i32 < NUM_BUTTONS; button_i32++ )
+    if (p_event_s == NULL)
     {
-        msg_s.btn_event_s = p_button_statuses_s[ button_i32 ].event_s;
-
-        /* If there is a button event */
-        if( msg_s.btn_event_s.event_e != BTN_NO_EVENT )
-        {
-            /* Check for message broadcast success */
-            if( MESSAGING_publish_to_topic( MSG_BUTTONS, &msg_s ) >= STATUS_OK )
-            {
-                send_status_e = STATUS_OK;
-            }
-            else
-            {
-                send_status_e = STATUS_ERR;
-            }
-
-            p_button_statuses_s[ button_i32 ].event_s.event_e = BTN_NO_EVENT;
-        }
+        return FALSE;
     }
 
-    return send_status_e;
+    BOOL popped_b = FALSE;
+
+    portENTER_CRITICAL(&button_spinlock_s);
+    if (event_ring_count_u8 > 0u)
+    {
+        *p_event_s = event_ring_s[event_ring_tail_u8];
+        event_ring_tail_u8 = (UINT8)((event_ring_tail_u8 + 1u) % BUTTON_RING_CAPACITY);
+        event_ring_count_u8--;
+        popped_b = TRUE;
+    }
+    portEXIT_CRITICAL(&button_spinlock_s);
+
+    return popped_b;
 }
 
-/**===< global >===============================================================
- * NAME:
- *      BUTTON_check_event() - checks the provided button event against a specific
- *      button and one of several event types
- * 
- * SUMMARY:
- *      Takes a BUTTON_EVENT_T and checks if it matches with the provided BUTTON_E
- *      and BUTTON_EVENT_E. Used to verify if a specific button was used in a
- *      specific way.
- * 
- *      Since BUTTON_EVENT_E enums are individual bits, multiple options can be
- *      passed in a single call if different press types are valid.
- * 
- *      (ie.) Editing a number
- *          - All press types are valid to increment
- * 
- *          BUTTON_check_event( *, *, BTN_PRESSED | BTN_HELD | BTN_REPEAT );
- * 
- * INPUT REQUIREMENTS:
- *      BUTTON_EVENT_T* - must be a valid pointer
- * 
- * OUTPUT GUARANTEES:
- *      Will return true (1) if there is a match, false (0) otherwise.
- **===< global >===============================================================*/
-BOOL BUTTON_check_event( BUTTON_EVENT_T* p_button_event_s, BUTTON_E button_to_check_e, BUTTON_EVENT_E events_to_check_e )
+BOOL BUTTON_check_event(
+    const BUTTON_EVENT_T* p_button_event_s,
+    BUTTON_E button_to_check_e,
+    BUTTON_EVENT_E events_to_check_e
+)
 {
-    BUTTON_E        received_button_e   = p_button_event_s->button_e;   // Received buttton
-    BUTTON_EVENT_E  received_event_e    = p_button_event_s->event_e;    // Received event type
-    BOOL            event_match_b       = FALSE;                        // Is it a match?
-
-    /* Compare buttons */
-    if( received_button_e == button_to_check_e )
+    if (p_button_event_s == NULL)
     {
-        /* Compare event bits */
-        if( ( received_event_e & events_to_check_e ) == received_event_e )
-        {
-            event_match_b = TRUE;
-        }
+        return FALSE;
     }
 
-    return event_match_b;
+    if (p_button_event_s->button_e == button_to_check_e &&
+        p_button_event_s->event_e != BTN_NO_EVENT &&
+        (p_button_event_s->event_e & events_to_check_e) == p_button_event_s->event_e)
+    {
+        return TRUE;
+    }
+
+    return FALSE;
 }
 
-/**===< global >===============================================================
- * NAME:
- *      BUTTON_event_to_string() - turns a button event to a string.
- * 
- * SUMMARY:
- *      Takes a button event, a pointer to a character buffer, and a maximum
- *      length to print. Will print a readable string into the passed buffer.
- * 
- * INPUT REQUIREMENTS:
- *      CHAR* - must be a valid pointer to a buffer
- *      INT32 - must be >0
- * 
- * OUTPUT GUARANTEES:
- *      Will return the number of characters printed into the buffer.
- *          - Returns -1 if an error occurs
- *      Will not print more than the INT32 limit into the buffer.
- **===< global >===============================================================*/
-INT32 BUTTON_event_to_string( BUTTON_EVENT_T* p_button_event_s, CHAR* p_string_c, INT32 len_i32 )
+INT32 BUTTON_event_to_string(const BUTTON_EVENT_T* p_button_event_s, CHAR* p_string_c, INT32 len_i32)
 {
-    if( p_string_c == NULL || len_i32 <= 0 ){ return -1; }
-
-    BUTTON_E    button_e                = p_button_event_s->button_e;
-    INT32       num_chars_printed_i32   = 0;
-    CHAR        p_event_string_c[ 20 ];
-
-    switch( p_button_event_s->event_e )
+    if (p_button_event_s == NULL || p_string_c == NULL || len_i32 <= 0)
     {
-        case( BTN_NO_EVENT ):
-        {
-            snprintf( p_event_string_c, 20 - 1, "no event." );
-            break;
-        }
-
-        case( BTN_PRESSED ):
-        {
-            snprintf( p_event_string_c, 20 - 1, "being pressed..." );
-            break;
-        }
-
-        case( BTN_PRESS_RELEASED ):
-        {
-            snprintf( p_event_string_c, 20 - 1, "was pressed." );
-            break;
-        }
-
-        case( BTN_HELD ):
-        {
-            snprintf( p_event_string_c, 20 - 1, "being held..." );
-            break;
-        }
-
-        case( BTN_HOLD_RELEASED ):
-        {
-            snprintf( p_event_string_c, 20 - 1, "was held." );
-            break;
-        }
-
-        case( BTN_REPEAT ):
-        {
-            snprintf( p_event_string_c, 20 - 1, "repeated!" );
-            break;
-        }
-
-        default:
-        {
-            snprintf( p_event_string_c, 20 - 1, "ERROR" );
-            break;
-        }
+        return -1;
     }
 
-    num_chars_printed_i32 = snprintf( p_string_c, len_i32 - 1, "%s %s", p_button_names_c[ button_e ], p_event_string_c );
-    return num_chars_printed_i32;
+    const CHAR* p_btn_name_c = ((UINT32)p_button_event_s->button_e < (UINT32)NUM_BUTTONS)
+        ? p_button_names_c[(UINT32)p_button_event_s->button_e]
+        : "Unknown";
+
+    const CHAR* p_evt_str_c = "ERROR";
+    switch (p_button_event_s->event_e)
+    {
+        case BTN_NO_EVENT:       p_evt_str_c = "no event.";       break;
+        case BTN_PRESSED:        p_evt_str_c = "being pressed..."; break;
+        case BTN_PRESS_RELEASED: p_evt_str_c = "was pressed.";    break;
+        case BTN_HELD:           p_evt_str_c = "being held...";   break;
+        case BTN_HOLD_RELEASED:  p_evt_str_c = "was held.";       break;
+        case BTN_REPEAT:         p_evt_str_c = "repeated!";       break;
+        default:                 p_evt_str_c = "ERROR";           break;
+    }
+
+    return snprintf(p_string_c, (size_t)len_i32, "%s %s", p_btn_name_c, p_evt_str_c);
 }
 
 /* End */

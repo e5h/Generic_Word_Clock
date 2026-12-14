@@ -1,6 +1,8 @@
 **/.devcontainer/
 **/.vscode/
 **/build/
+**/managed_components/
+**/node_modules/
 **/cmake-build-debug*/
 **/.idea/
 **/*.bkp

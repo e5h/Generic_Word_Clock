@@ -183,7 +183,7 @@
 #define TSR2_MODE_LB                    (0b010 << TSR2_SHIFT) // record last time switch to battery event
 #define TSR2_MODE_LV                    (0b011 << TSR2_SHIFT) // record last time switch to VDD event
 #define TSR2_MODE_FE                    (0b100 << TSR2_SHIFT) // record first TS pin event
-#define TSR2_MODE_LE                    (0b101 << TS02_SHIFT) // record last TS pin event
+#define TSR2_MODE_LE                    (0b101 << TSR2_SHIFT) // record last TS pin event
 
 #define TSR_MODE_M_TSR3                 (0xC0u) // Mask - timestamp 3 [b7:6]
 #define TSR3_SHIFT                      (6)     // TSR3 shift
@@ -465,9 +465,18 @@
 /*][ GLOBAL : Exportable Function Prototypes ][================================*/
 /*=============================================================================*/
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 extern STATUS_E     RTC_init(UINT8 rtc_addr_u8);
 extern STATUS_E     RTC_get_time(struct tm* p_timestamp_s);
-extern STATUS_E     RTC_set_time(struct tm* p_timestamp_s);
+extern STATUS_E     RTC_set_time(const struct tm* p_timestamp_s);
+extern BOOL         RTC_is_battery_low(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 /* End */
 #define WC_RTC_H

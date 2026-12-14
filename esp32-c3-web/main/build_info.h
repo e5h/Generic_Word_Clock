@@ -1,50 +1,57 @@
 /*==============================================================================
  *==============================================================================
  * NAME:
- *      lib_connect.h
+ *      build_info.h
  *
  * PURPOSE:
- *      Component for simple wifi connections.
+ *      Exposes compile-time git/build metadata and hardware flash size for
+ *      startup diagnostics, portal status, and WebSerial PING responses.
  *
  * DEPENDENCIES:
- *      ---
+ *      lib_includes.h
  *
  *==============================================================================
- * (C) Andrew Bright 2024, github.com/e5h
+ * (C) Andrew Bright 2026, github.com/e5h
  *==============================================================================
  *=============================================================================*/
 
-#ifndef H_LIB_CONNECT
-
-/*=============================================================================*/
-/*][ Feature Switches ][=======================================================*/
-/*=============================================================================*/
+#ifndef WC_BUILD_INFO_H
+#define WC_BUILD_INFO_H
 
 /*=============================================================================*/
 /*][ Include Files ][==========================================================*/
 /*=============================================================================*/
 
-#include "esp_err.h"
+#include "lib_includes.h"
 
 /*=============================================================================*/
 /*][ GLOBAL : Constants and Types ][===========================================*/
 /*=============================================================================*/
 
-/*=============================================================================*/
-/*][ GLOBAL : Exportable Variables ][==========================================*/
-/*=============================================================================*/
+typedef struct {
+    const CHAR* git_describe;
+    const CHAR* git_sha;
+    BOOL        git_dirty_b;
+    UINT32      git_commit_count_u32;
+    const CHAR* build_date;
+    const CHAR* build_time;
+    const CHAR* idf_ver;
+    UINT8       flash_size_mb_u8;
+} BUILD_INFO_T;
 
 /*=============================================================================*/
 /*][ GLOBAL : Exportable Function Prototypes ][================================*/
 /*=============================================================================*/
 
-void        CONNECT_init(void);
-esp_err_t   CONNECT_wifi_sta(const char* ssid, const char* pass, int timeout_ms);
-void        CONNECT_wifi_ap(const char* ssid, const char* pass);
-void        CONNECT_wifi_disconnect(void);
-extern void CONNECT_stop_interfaces(void);
-extern void CONNECT_start_interfaces(void);
+#ifdef __cplusplus
+extern "C" {
+#endif
 
-/* End */
-#define H_LIB_CONNECT
+extern const BUILD_INFO_T* BUILD_INFO_get(void);
+extern void                BUILD_INFO_log_banner(void);
+
+#ifdef __cplusplus
+}
+#endif
+
 #endif
