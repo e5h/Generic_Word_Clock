@@ -1,0 +1,64 @@
+---
+base: luau
+name: clock_host
+globals:
+  led.clear:
+    args: []
+  led.setCount:
+    args:
+      - type: number
+  led.getCount:
+    args: []
+  led.setPixel:
+    args:
+      - type: number
+      - type: number
+      - type: number
+      - type: number
+      - type: number
+        required: false
+  led.setGlobalBrightness:
+    args:
+      - type: number
+  led.getGlobalBrightness:
+    args: []
+  led.show:
+    args: []
+  led.setIndicator:
+    args:
+      - type: string
+      - type: string
+  time.now:
+    args: []
+  time.uptimeMs:
+    args: []
+  store.loadJson:
+    args: []
+  store.saveJson:
+    args:
+      - type: string
+  store.jsonEncode:
+    args:
+      - type: any
+  store.jsonDecode:
+    args:
+      - type: string
+  net.getState:
+    args: []
+  net.setPortal:
+    args:
+      - type: bool
+      - type: bool
+        required: false
+  net.requestSync:
+    args: []
+  net.fetch:
+    args:
+      - type: string
+  clock.register:
+    args:
+      - type: table
+  clock.log:
+    args:
+      - type: string
+      - type: string

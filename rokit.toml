@@ -1,0 +1,4 @@
+[tools]
+luau-lsp = "johnnymorganz/luau-lsp@1.69.0"
+selene = "kampfkarren/selene@0.31.0"
+stylua = "johnnymorganz/stylua@2.5.2"
