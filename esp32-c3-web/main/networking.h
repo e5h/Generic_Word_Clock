@@ -4,25 +4,20 @@
  *      networking.h
  *
  * PURPOSE:
- *      Higher level interfaces related to networking in the application. These
- *      include:
- *          -> NTP time retrieval
- *          -> REST api endpoints
- *          -> Static webpage hosting
+ *      Event-driven on-demand AP+STA Wi-Fi lifecycle, Captive DNS responder,
+ *      mDNS service advertisement, Wi-Fi scan/live STA credential probe with
+ *      60-second AP holdover, and transient/portal async SNTP sync.
  *
  * DEPENDENCIES:
- *      ---
+ *      lib_includes.h
  *
  *==============================================================================
- * (C) Andrew Bright 2024, github.com/e5h
+ * (C) Andrew Bright 2024-2026, github.com/e5h
  *==============================================================================
  *=============================================================================*/
 
 #ifndef WC_NETWORKING_H
-
-/*=============================================================================*/
-/*][ Feature Switches ][=======================================================*/
-/*=============================================================================*/
+#define WC_NETWORKING_H
 
 /*=============================================================================*/
 /*][ Include Files ][==========================================================*/
@@ -30,91 +25,57 @@
 
 #include "lib_includes.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*=============================================================================*/
 /*][ GLOBAL : Constants and Types ][===========================================*/
 /*=============================================================================*/
 
-#ifdef CONFIG_ESP_TZ_STRING_CUT0GDT
-#define BASE_TZ_STRING "CUT0GDT"
-#elif defined(CONFIG_ESP_TZ_STRING_GMT0BST)
-#define BASE_TZ_STRING "GMT0BST"
-#elif defined(CONFIG_ESP_TZ_STRING_AZOREST1AZOREDT)
-#define BASE_TZ_STRING "AZOREST1AZOREDT"
-#elif defined(CONFIG_ESP_TZ_STRING_FALKST2FALKDT)
-#define BASE_TZ_STRING "FALKST2FALKDT"
-#elif defined(CONFIG_ESP_TZ_STRING_GRNLNDST3GRNLNDDT)
-#define BASE_TZ_STRING "GRNLNDST3GRNLNDDT"
-#elif defined(CONFIG_ESP_TZ_STRING_AST4ADT)
-#define BASE_TZ_STRING "AST4ADT"
-#elif defined(CONFIG_ESP_TZ_STRING_EST5EDT)
-#define BASE_TZ_STRING "EST5EDT"
-#elif defined(CONFIG_ESP_TZ_STRING_CST6CDT)
-#define BASE_TZ_STRING "CST6CDT"
-#elif defined(CONFIG_ESP_TZ_STRING_MST7MDT)
-#define BASE_TZ_STRING "MST7MDT"
-#elif defined(CONFIG_ESP_TZ_STRING_PST8PDT)
-#define BASE_TZ_STRING "PST8PDT"
-#elif defined(CONFIG_ESP_TZ_STRING_AST9ADT_ALASKA)
-    #define BASE_TZ_STRING "AST9ADT"
-#elif defined(CONFIG_ESP_TZ_STRING_HST10HDT)
-    #define BASE_TZ_STRING "HST10HDT"
-#elif defined(CONFIG_ESP_TZ_STRING_BST11BDT)
-    #define BASE_TZ_STRING "BST11BDT"
-#elif defined(CONFIG_ESP_TZ_STRING_NZST_12NZDT)
-    #define BASE_TZ_STRING "NZST-12NZDT"
-#elif defined(CONFIG_ESP_TZ_STRING_MET_11METDT)
-    #define BASE_TZ_STRING "MET-11METDT"
-#elif defined(CONFIG_ESP_TZ_STRING_EET_10EETDT)
-    #define BASE_TZ_STRING "EET-10EETDT"
-#elif defined(CONFIG_ESP_TZ_STRING_JST_9JSTDT)
-    #define BASE_TZ_STRING "JST-9JSTDT"
-#elif defined(CONFIG_ESP_TZ_STRING_KORST_9KORDT)
-    #define BASE_TZ_STRING "KORST-9KORDT"
-#elif defined(CONFIG_ESP_TZ_STRING_WAUST_8WAUDT)
-    #define BASE_TZ_STRING "WAUST-8WAUDT"
-#elif defined(CONFIG_ESP_TZ_STRING_TAIST_8TAIDT)
-    #define BASE_TZ_STRING "TAIST-8TAIDT"
-#elif defined(CONFIG_ESP_TZ_STRING_THAIST_7THAIDT)
-    #define BASE_TZ_STRING "THAIST-7THAIDT"
-#elif defined(CONFIG_ESP_TZ_STRING_TASHST_6TASHDT)
-    #define BASE_TZ_STRING "TASHST-6TASHDT"
-#elif defined(CONFIG_ESP_TZ_STRING_PAKST_5PAKDT)
-    #define BASE_TZ_STRING "PAKST-5PAKDT"
-#elif defined(CONFIG_ESP_TZ_STRING_WST_4WDT)
-    #define BASE_TZ_STRING "WST-4WDT"
-#elif defined(CONFIG_ESP_TZ_STRING_MEST_3MEDT)
-    #define BASE_TZ_STRING "MEST-3MEDT"
-#elif defined(CONFIG_ESP_TZ_STRING_SAUST_3SAUDT)
-    #define BASE_TZ_STRING "SAUST-3SAUDT"
-#elif defined(CONFIG_ESP_TZ_STRING_WET_2WET)
-    #define BASE_TZ_STRING "WET-2WET"
-#elif defined(CONFIG_ESP_TZ_STRING_USAST_2USADT)
-    #define BASE_TZ_STRING "USAST-2USADT"
-#elif defined(CONFIG_ESP_TZ_STRING_NFT_1DFT)
-    #define BASE_TZ_STRING "NFT-1DFT"
-#else
-    #warning "No timezone!"
-#endif
+#define NETWORKING_AP_SSID          "WordClock-Setup"
+#define NETWORKING_AP_IP_STR        "192.168.4.1"
+#define NETWORKING_MAX_SCAN_APS     (16u)
+#define NETWORKING_HOLDOVER_SEC     (60u)
 
-/*=============================================================================*/
-/*][ GLOBAL : Exportable Variables ][==========================================*/
-/*=============================================================================*/
+typedef struct {
+    CHAR    ssid_c[33];
+    INT8    rssi_i8;
+    UINT8   authmode_u8;
+} NETWORKING_SCAN_AP_T;
 
 /*=============================================================================*/
 /*][ GLOBAL : Exportable Function Prototypes ][================================*/
 /*=============================================================================*/
 
-// NTP related functions
-extern esp_err_t NETWORKING_NTP_init();
-extern esp_err_t NETWORKING_NTP_get_time_string( CHAR* p_buffer_c, INT32 len_i32 );
-extern esp_err_t NETWORKING_NTP_get_time_stamp( CHAR* p_buffer_c, INT32 len_i32 );
-extern esp_err_t NETWORKING_NTP_get_time_info( struct tm** p_time_info_s );
+extern STATUS_E     NETWORKING_init(void);
+extern STATUS_E     NETWORKING_set_portal(BOOL enabled_b, BOOL force_ap_setup_b);
+extern STATUS_E     NETWORKING_request_ntp_sync(void);
+extern void         NETWORKING_notify_portal_activity(void);
+extern BOOL         NETWORKING_is_ap_active(void);
+extern STATUS_E     NETWORKING_update_hostname(const CHAR* p_hostname_c);
 
-// API / webpage related functions
-extern esp_err_t NETWORKING_http_server_init();
+extern STATUS_E     NETWORKING_scan_wifi(
+    NETWORKING_SCAN_AP_T* p_out_aps_s,
+    UINT16 max_aps_u16,
+    UINT16* p_out_count_u16
+);
 
-extern esp_err_t NETWORKING_populate_clock_status_struct();
+extern STATUS_E     NETWORKING_connect_sta_probe(
+    const CHAR* p_ssid_c,
+    const CHAR* p_pass_c,
+    CHAR* p_out_ip_c,
+    size_t ip_cap,
+    CHAR* p_out_err_c,
+    size_t err_cap,
+    BOOL* p_out_holdover_b
+);
 
-/* End */
-#define WC_NETWORKING_H
+extern STATUS_E     NETWORKING_forget_wifi(void);
+extern const CHAR*  NETWORKING_authmode_to_str(UINT8 authmode_u8);
+
+#ifdef __cplusplus
+}
+#endif
+
 #endif
