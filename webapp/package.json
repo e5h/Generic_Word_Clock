@@ -1,0 +1,36 @@
+{
+  "name": "generic-word-clock-webapp",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "sync-assets": "node ./scripts/sync-assets.mjs",
+    "predev": "node ./scripts/sync-assets.mjs",
+    "dev": "vite",
+    "prebuild": "node ./scripts/sync-assets.mjs",
+    "build": "tsc --noEmit && vite build",
+    "precheck": "node ./scripts/sync-assets.mjs",
+    "check": "tsc --noEmit",
+    "pretest": "node ./scripts/sync-assets.mjs",
+    "test": "vitest run",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "esptool-js": "0.7.1",
+    "luau-web": "1.5.1",
+    "openscad-wasm": "0.0.4",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "three": "^0.174.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@types/three": "^0.174.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.2",
+    "vitest": "^3.0.9"
+  }
+}
